@@ -1,0 +1,32 @@
+# Environment files and secrets (never upload)
+.env
+.env.*
+
+# Git metadata
+.git
+.gitignore
+
+# Virtual environments
+.venv
+venv
+env
+
+# Python caches and artifacts
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# Local development and standalone test scripts
+tests/
+test_*.py
+testing_*.py
+practice.py
+README.md
+*.md
+.vscode
+.idea
+*.log
