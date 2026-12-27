@@ -6,9 +6,11 @@ Multi-team AI Gateway built with **FastAPI** and deployed to **Google Cloud Run*
 
 | Property | Value |
 | :--- | :--- |
-| **Service URL** | `https://tomato-ai-gateway-99798674090.asia-south1.run.app` |
-| **Swagger Docs** | `https://tomato-ai-gateway-99798674090.asia-south1.run.app/docs` |
-| **Health Check** | `https://tomato-ai-gateway-99798674090.asia-south1.run.app/health` |
+| **Service URL** | `https://tomato-ai-gateway-3szof4ofua-el.a.run.app` |
+| **Swagger Docs** | `https://tomato-ai-gateway-3szof4ofua-el.a.run.app/docs` |
+| **Health Check** | `https://tomato-ai-gateway-3szof4ofua-el.a.run.app/health` |
+| **MCP Endpoint** | `https://tomato-ai-gateway-3szof4ofua-el.a.run.app/mcp` *(Bearer auth)* |
+| **Current Revision** | `tomato-ai-gateway-00004-5xd` |
 | **Platform** | Google Cloud Run (source deployment via Dockerfile) |
 | **Project ID** | `buildathon-504708` |
 | **Region** | `asia-south1` (Mumbai) |
@@ -16,53 +18,105 @@ Multi-team AI Gateway built with **FastAPI** and deployed to **Google Cloud Run*
 | **Resources** | 1 CPU, 1 GiB memory, 300s timeout, `max-instances=1` |
 | **Runtime SA** | `tomato-ai-gateway-sa@buildathon-504708.iam.gserviceaccount.com` |
 
+## Architecture Overview
+
+```text
+Client / Refund Agent
+        │
+        ▼
+  FastAPI Gateway (Cloud Run)
+        │
+        ├── Authentication (per-team API keys)
+        ├── Rate Limits / Monetary & Token Budgets
+        ├── PII Guardrails & Blocked Topics
+        │
+        ▼
+  Semantic Cache (Gemini embeddings, per-team, 300s TTL)
+        │
+        ▼
+  Preferred-Provider Router & Circuit Breaker
+      /   \
+   Groq   Gemini
+      \   /
+   Automatic Fallback
+        │
+        ▼
+  Response + Token/Cost Usage
+        │
+        ▼
+  Tracing / Metrics (in-memory)
+        │
+        ▼
+  MCP Analytics Server (/mcp, Bearer auth)
+```
+
+For full sequence diagrams, state machines, and module details, see [architecture.md](architecture.md).
+
 ## Features
 
 - **Multi-Team API Key Auth:** Create isolated teams with per-team API keys (`Authorization: Bearer <key>` or `X-API-Key`).
-- **Multi-Provider Routing & Failover:** Routes between **Groq** (`openai/gpt-oss-20b`) and **Gemini** (`gemini-3.8-flash`) based on team `preferred_provider` (`auto`, `groq`, `gemini`) with automatic fallback.
-- **Circuit Breaker:** Tracks consecutive failures per provider (opens after 3 failures, enters half-open after 120s).
-- **OpenAI-Compatible Chat & Streaming:** Supports `/v1/chat/completions` for both standard JSON responses and Server-Sent Events (SSE) streaming via Groq.
+- **Preferred-Provider Routing & Automatic Fallback:** Routes between **Groq** (`openai/gpt-oss-20b`) and **Gemini** (`gemini-3.8-flash`) based on team `preferred_provider` (`auto`, `groq`, `gemini`) with automatic failover (no cost/latency/quality-policy routing or exponential backoff retries).
+- **Circuit Breaker:** Tracks consecutive failures per provider (opens after 3 failures, enters half-open after 120s) and skips open providers.
+- **OpenAI-Compatible Chat & Streaming:** Supports `/v1/chat/completions` for standard JSON responses; Server-Sent Events (SSE) streaming is currently supported through **Groq**.
 - **Tool Calling & Refund Agent:** Supports OpenAI-style function calling for `get_order_status` and `check_refund` tools, plus a direct `/api/refunds/check` endpoint.
 - **Semantic Caching:** Uses Gemini embeddings (`gemini-embedding-001`) with cosine similarity (`>= 0.90`) and a 300s TTL, isolated per team.
 - **Guardrails:** Redacts PII (email, phone, Aadhaar, PAN, credit card) before cache lookup and provider calls, and enforces per-team blocked topics.
 - **Billing, Budgets & Rate Limiting:** Calculates request costs in USD/INR (including Gemini thinking tokens), enforces monetary budgets, token budgets, and per-minute RPM limits.
-- **Prompt Registry & Evaluation:** Version, list, promote, compare, and keyword-evaluate prompts.
-- **Observability:** Per-team request traces, latency percentiles (`p50`/`p95`), error rate, cache hit rate, and dashboard summary.
+- **Prompt Registry & Keyword Evaluation:** Version, list, promote, compare, and run keyword-based evaluation against expected keywords (not a multi-model benchmark).
+- **Observability:** In-memory per-team request traces, latency percentiles (`p50`/`p95`), error rate, cache hit rate, and dashboard summary (reset on restart/redeploy).
 - **Evaluation & Chaos Hooks:** Conditional `/api/eval/*` endpoints and `X-Tomato-Chaos` header controlled by `EVAL_MODE`.
-- **MCP Analytics Server (repo module):** Standalone `FastMCP` server under `services/gateway/app/mcp_server/` exposing platform/team/provider/latency/cache analytics tools with bearer-token middleware (`MCP_ACCESS_TOKEN`).
+- **MCP Analytics Server:** Integrated `FastMCP` server mounted under `/mcp` exposing platform/team/provider/latency/cache analytics tools with Streamable HTTP transport, bearer-token authentication (`MCP_ACCESS_TOKEN`), and DNS rebinding protection.
 
 ## Project Structure
 
 ```text
 tomato_ai_platform/
 ├── Dockerfile                    # Python 3.11-slim container image for Cloud Run
-├── .gcloudignore                 # Excludes .env, .git, .venv, caches, and tests
+├── .gcloudignore                 # Excludes .env, .git, .venv, caches, docs, and tests
+├── .gitignore                    # Excludes .env, .venv, and Python caches
 ├── .env.example                  # Safe environment variable placeholders
-├── requirements.txt              # Pinned runtime dependencies
+├── requirements.txt              # Pinned runtime dependencies (includes mcp==1.23.1)
 ├── pyproject.toml                # Project metadata & dependencies (Python 3.11)
+├── README.md
+├── architecture.md
+│
 ├── services/
 │   └── gateway/
 │       └── app/
-│           ├── main.py           # FastAPI app & route definitions
-│           ├── config.py         # Environment config, model names, pricing
+│           ├── main.py           # FastAPI app, routes, and /mcp mount
 │           ├── billing.py        # USD/INR cost calculation
+│           ├── config.py         # Environment config, model names, pricing
 │           ├── circuit_breaker.py
-│           ├── evaluation.py
+│           ├── evaluation.py     # Keyword-based prompt evaluation
 │           ├── guardrails.py     # PII redaction & blocked-topic checks
 │           ├── prompt_registry.py
 │           ├── refund_agent.py   # Mock order lookup & refund eligibility
 │           ├── semantic_cache.py # Gemini embedding semantic cache
-│           ├── tracing.py        # Request traces & latency metrics
+│           ├── tracing.py        # In-memory request traces & latency metrics
 │           ├── providers/
 │           │   ├── gemini.py
 │           │   └── groq.py
 │           ├── schemas/
 │           │   ├── chat.py
 │           │   └── team.py
-│           └── mcp_server/       # Standalone FastMCP analytics server (unmounted)
+│           └── mcp_server/       # FastMCP analytics server (mounted at /mcp)
 │               ├── auth.py       # Bearer token middleware (MCP_ACCESS_TOKEN)
-│               └── server.py     # MCP analytics tools
-└── test_*.py                     # Standalone local test scripts
+│               └── server.py     # 6 MCP analytics tools + DNS rebinding protection
+│
+└── tests/
+    ├── test_budget.py
+    ├── test_circuit_breaker.py
+    ├── test_evaluation.py
+    ├── test_gemini.py
+    ├── test_groq.py
+    ├── test_guardrails.py
+    ├── test_prompt_registry.py
+    ├── test_redaction.py
+    ├── test_refund_agent.py
+    ├── test_semantic_cache.py
+    ├── test_stream.py
+    ├── test_tool_calling.py
+    └── testing_billing.py
 ```
 
 ## API Endpoints
@@ -108,7 +162,8 @@ Copy `.env.example` to `.env` for local development (never commit `.env`):
 | `GROQ_API_KEY` | Yes | Groq API key (used for Groq chat completions, streaming, and tool calling) |
 | `EVAL_MODE` | No (default `false`) | Set to `true` to enable `/api/eval/*` endpoints and `X-Tomato-Chaos` header |
 | `PORT` | No (default `8080`) | HTTP port (automatically injected by Cloud Run) |
-| `MCP_ACCESS_TOKEN` | MCP server only | Bearer token required by `MCPBearerAuthMiddleware` |
+| `MCP_ACCESS_TOKEN` | Yes (for `/mcp`) | Bearer token required by `MCPBearerAuthMiddleware` |
+| `MCP_ALLOWED_HOST` | Cloud Run | Deployed hostname allowed by FastMCP DNS rebinding protection |
 
 ## Local Development
 
@@ -128,15 +183,15 @@ uvicorn services.gateway.app.main:app --host 0.0.0.0 --port 8080 --reload
 
 ```powershell
 # Health check
-curl.exe https://tomato-ai-gateway-99798674090.asia-south1.run.app/health
+curl.exe https://tomato-ai-gateway-3szof4ofua-el.a.run.app/health
 
 # Create a team (store api_key securely; avoid logging it)
-curl.exe -X POST https://tomato-ai-gateway-99798674090.asia-south1.run.app/api/teams `
+curl.exe -X POST https://tomato-ai-gateway-3szof4ofua-el.a.run.app/api/teams `
   -H "Content-Type: application/json" `
   -d '{"name":"Demo Team","budget":50,"rpm":30}'
 
 # Chat completion
-curl.exe -X POST https://tomato-ai-gateway-99798674090.asia-south1.run.app/v1/chat/completions `
+curl.exe -X POST https://tomato-ai-gateway-3szof4ofua-el.a.run.app/v1/chat/completions `
   -H "Authorization: Bearer YOUR_TEAM_API_KEY" `
   -H "Content-Type: application/json" `
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}]}'
@@ -144,7 +199,7 @@ curl.exe -X POST https://tomato-ai-gateway-99798674090.asia-south1.run.app/v1/ch
 
 ## Cloud Run Deployment
 
-Provider API keys are stored in **Google Secret Manager** (`GEMINI_API_KEY` and `GROQ_API_KEY`) and mounted into the container at runtime. Never pass secrets in source files or CLI arguments.
+Provider API keys and the MCP token are stored in **Google Secret Manager** (`GEMINI_API_KEY`, `GROQ_API_KEY`, and `MCP_ACCESS_TOKEN`) and mounted into the container at runtime. Never pass secrets in source files or CLI arguments.
 
 ### Redeploy Future Changes
 
@@ -159,8 +214,8 @@ gcloud run deploy tomato-ai-gateway `
   --timeout 300 `
   --max-instances 1 `
   --allow-unauthenticated `
-  --set-env-vars "EVAL_MODE=true" `
-  --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest" `
+  --set-env-vars "EVAL_MODE=true,MCP_ALLOWED_HOST=tomato-ai-gateway-3szof4ofua-el.a.run.app" `
+  --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest,MCP_ACCESS_TOKEN=MCP_ACCESS_TOKEN:latest" `
   --quiet
 ```
 
@@ -189,7 +244,17 @@ gcloud run services logs read tomato-ai-gateway `
 
 ## MCP Analytics Server
 
-The repository also includes a standalone `FastMCP` analytics server in `services/gateway/app/mcp_server/server.py` (tools: `get_platform_summary`, `get_team_spending`, `get_top_spending_team`, `get_provider_stats`, `get_latency_metrics_tool`, `get_cache_metrics`) and bearer authentication middleware in `auth.py`. It is **not yet mounted** in `main.py` and the `mcp` dependency is not yet included in `requirements.txt`.
+Tomato AI includes an authenticated Model Context Protocol (MCP) analytics server built with FastMCP.
+
+It exposes six tools:
+- `get_platform_summary` — Platform-wide request and performance metrics.
+- `get_team_spending` — Spending and token usage by team.
+- `get_top_spending_team` — Highest-spending team.
+- `get_provider_stats` — Provider-level request and cost statistics.
+- `get_latency_metrics_tool` — Latency percentiles and error rates.
+- `get_cache_metrics` — Semantic cache hit and miss statistics.
+
+The MCP server uses Streamable HTTP transport, bearer-token authentication, and DNS rebinding protection. It is integrated with the FastAPI application under `/mcp`.
 
 ## Known Limitations
 

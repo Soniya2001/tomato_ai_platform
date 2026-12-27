@@ -7,19 +7,19 @@ This document describes the runtime architecture, request flows, module responsi
 
 ## 1. System Context & Deployment Architecture
 
-The gateway is a single **FastAPI** service packaged in a `python:3.11-slim` container and deployed to **Google Cloud Run** (`asia-south1`). External LLM providers are accessed over HTTPS, and provider credentials are injected at startup from **Google Secret Manager**.
+The gateway is a single **FastAPI** service packaged in a `python:3.11-slim` container and deployed to **Google Cloud Run** (`asia-south1`, active revision `tomato-ai-gateway-00004-5xd`). External LLM providers are accessed over HTTPS, and provider credentials plus the MCP access token are injected at startup from **Google Secret Manager**.
 
 ```mermaid
-flowchart LR
-    Client["Client / Evaluator"] -->|HTTPS| CR["Cloud Run: tomato-ai-gateway<br/>(asia-south1, 1 CPU, 1 GiB, max-instances=1)"]
-    CR -->|Secret env injection| SM["Google Secret Manager<br/>(GEMINI_API_KEY, GROQ_API_KEY)"]
-    SA["Runtime Service Account<br/>tomato-ai-gateway-sa"] -.->|secretAccessor| SM
-    CR -.->|Runs as| SA
-
-    CR -->|Chat + Streaming + Tool Calling| Groq["Groq API<br/>(openai/gpt-oss-20b)"]
-    CR -->|Chat Generation + Embeddings| Gemini["Google Gemini API<br/>(gemini-3.8-flash, gemini-embedding-001)"]
-    CR -->|Structured stdout/stderr| Logs["Cloud Logging"]
+flowchart TD
+    Client["Client"] --> GW["Cloud Run - FastAPI Gateway"]
+    GW --> Chat["Chat Completion API"]
+    GW --> MCP["Authenticated MCP Endpoint"]
+    Chat --> Providers["Groq / Gemini"]
+    Chat --> Traces["In-memory Tracing"]
+    MCP --> Traces
 ```
+
+Credentials (`GEMINI_API_KEY`, `GROQ_API_KEY`, `MCP_ACCESS_TOKEN`) are injected into Cloud Run from **Google Secret Manager** via `tomato-ai-gateway-sa`, and stdout/stderr logs flow to **Cloud Logging**.
 
 ### Runtime Configuration
 
@@ -27,9 +27,13 @@ flowchart LR
 | :--- | :--- |
 | **Entrypoint** | `uvicorn services.gateway.app.main:app --host 0.0.0.0 --port ${PORT:-8080}` |
 | **Container** | `python:3.11-slim`, non-root `appuser`, `PYTHONUNBUFFERED=1`, `PYTHONDONTWRITEBYTECODE=1` |
+| **Dependencies** | `fastapi==0.118.3`, `uvicorn==0.38.0`, `pydantic==2.13.3`, `python-dotenv==1.2.4`, `google-genai==3.12.0`, `groq==1.7.0`, `mcp==1.23.1` |
 | **Cloud Run Project / Region** | `buildathon-504708` / `asia-south1` |
+| **Active Revision** | `tomato-ai-gateway-00004-5xd` (100% traffic) |
 | **Scaling** | `max-instances=1` (preserves in-memory state consistency), `timeout=300s` |
-| **Public Access** | `allUsers` → `roles/run.invoker` (application-level API key auth guards protected routes) |
+| **Env Vars** | `EVAL_MODE=true`, `MCP_ALLOWED_HOST=tomato-ai-gateway-3szof4ofua-el.a.run.app` |
+| **Secrets** | `GEMINI_API_KEY`, `GROQ_API_KEY`, `MCP_ACCESS_TOKEN` (from Secret Manager `:latest`) |
+| **Public Access** | `allUsers` → `roles/run.invoker` (application-level API key / bearer token auth guards protected routes) |
 
 ---
 
@@ -111,7 +115,7 @@ sequenceDiagram
 
 | Module | Responsibility | Key Details |
 | :--- | :--- | :--- |
-| `services/gateway/app/main.py` | FastAPI app, routing, auth dependency, orchestration | Exposes health, teams, chat completions, prompts, traces, dashboard, refund check, and `EVAL_MODE` endpoints |
+| `services/gateway/app/main.py` | FastAPI app, routing, auth dependency, lifespan, orchestration | Exposes health, teams, chat completions, prompts, traces, dashboard, refund check, and `EVAL_MODE` endpoints; manages MCP session manager lifespan and mounts `protected_mcp_app` via `app.mount("/", protected_mcp_app)` |
 | `services/gateway/app/config.py` | Configuration, model names, pricing table | Reads `EVAL_MODE`; defines `GEMINI_MODEL`, `GROQ_MODEL`, per-1M-token USD pricing, and `USD_TO_INR = 92.86` |
 | `services/gateway/app/providers/groq.py` | Groq SDK wrapper | `generate_groq_response` (supports `tools`/`tool_choice`) and `generate_groq_stream` using `openai/gpt-oss-20b` |
 | `services/gateway/app/providers/gemini.py` | Google GenAI SDK wrapper | Reuses a module-level `genai.Client` with `10000ms` HTTP timeout and `thinking_level="LOW"` on `gemini-3.8-flash` |
@@ -125,7 +129,7 @@ sequenceDiagram
 | `services/gateway/app/prompt_registry.py` | In-memory prompt versioning | Register versions, retrieve active/specific version, promote active version, compare two versions |
 | `services/gateway/app/evaluation.py` | Prompt evaluation | Case-insensitive keyword matching across test cases; returns pass/fail breakdown and score % |
 | `services/gateway/app/tracing.py` | Request observability | Records traces with UTC timestamps; computes `p50`/`p95` latency and error rate % |
-| `services/gateway/app/mcp_server/server.py` | Standalone FastMCP analytics server | Exposes 6 analytics tools over gateway traces (*not yet mounted in `main.py`*) |
+| `services/gateway/app/mcp_server/server.py` | Integrated FastMCP analytics server (`mcp==1.23.1`) | Mounted at `/mcp` via `StreamableHTTP`; exposes 6 analytics tools over in-memory traces with `TransportSecuritySettings` DNS rebinding protection (`MCP_ALLOWED_HOST`) |
 | `services/gateway/app/mcp_server/auth.py` | MCP bearer-token middleware | Constant-time (`hmac.compare_digest`) validation against `MCP_ACCESS_TOKEN` |
 
 ---
@@ -158,7 +162,7 @@ stateDiagram-v2
 1. **Redaction before caching and inference:** `validate_guardrails` mutates `message.content` in place, replacing detected PII patterns with `[REDACTED:<TYPE>]` before constructing the cache key or invoking any LLM provider.
 2. **Blocked-topic enforcement:** After redaction, messages are checked against the team's `blocked_topics` list; matches return `400 Bad Request`.
 3. **Cache key & isolation:** The cache key combines `model`, `temperature`, and redacted `role: content` lines. Entries are strictly scoped by `team_id` so teams never read each other's cached responses.
-4. **Bypass for tools:** Requests containing `tools` skip both cache lookup and cache storage to avoid serving stale tool decisions.
+4. **Bypass for tools and streaming behavior:** Requests containing `tools` skip both cache lookup and cache storage to avoid serving stale tool decisions. Streaming requests (`stream: true`) still run the cache lookup when no tools are present, but they do not return cached responses (the hit check requires `not request.stream`) and do not store streamed outputs back into the cache.
 5. **Embedding dependency:** Semantic cache lookup calls `gemini-embedding-001` before provider dispatch, so `GEMINI_API_KEY` is required at startup and for cache operations even when Groq serves chat completions.
 
 ---
@@ -188,14 +192,14 @@ For non-streaming Groq calls returning `tool_calls`:
 - Gemini `thinking_tokens` are added to `completion_tokens` as billable output tokens.
 - **Rate limiting:** 60-second sliding timestamp window per team (`429 Rate limit exceeded`).
 - **Monetary budget:** Checked pre-call (`remaining <= 0` → `402`) and post-call (`cost > remaining` → `402`) before deducting from `team_spending`.
-- **Token budget:** Checked pre-call and post-call (`used >= limit` → `429`) before adding to `team_token_usage`.
+- **Token budget:** Checks cumulative usage (`used >= limit` → `429`) before and after generation, before adding `total_tokens` to `team_token_usage`. It does **not** estimate or reserve projected tokens prior to invoking the provider.
 
 ---
 
 ## 8. Security Architecture
 
-- **Secrets Management:** `GEMINI_API_KEY` and `GROQ_API_KEY` are stored in Google Secret Manager and injected as environment variables into Cloud Run. Neither `.env` nor secret values enter Git or the container image (`.gitignore`, `.gcloudignore`, and explicit `COPY` rules in `Dockerfile`).
-- **Least-Privilege Runtime Identity:** Cloud Run runs as `tomato-ai-gateway-sa@buildathon-504708.iam.gserviceaccount.com` with `roles/secretmanager.secretAccessor` scoped strictly to the two secret resources.
+- **Secrets Management:** `GEMINI_API_KEY`, `GROQ_API_KEY`, and `MCP_ACCESS_TOKEN` are stored in Google Secret Manager and injected as environment variables into Cloud Run. Neither `.env` nor secret values enter Git or the container image (`.gitignore`, `.gcloudignore`, and explicit `COPY` rules in `Dockerfile`).
+- **Least-Privilege Runtime Identity:** Cloud Run runs as `tomato-ai-gateway-sa@buildathon-504708.iam.gserviceaccount.com` with `roles/secretmanager.secretAccessor` scoped strictly to those three secret resources.
 - **API Authentication:** Protected gateway endpoints require a valid team key (`tomato_<urlsafe-32>`) via `Authorization: Bearer <key>` or `X-API-Key`.
 - **Evaluation Mode Controls:** `/api/eval/providers`, `/api/eval/team`, and the `X-Tomato-Chaos: fail-provider=<name>` header are active only when `EVAL_MODE=true`.
 - **MCP Auth Middleware:** `MCPBearerAuthMiddleware` returns `503` if `MCP_ACCESS_TOKEN` is unset and `401` on invalid/missing tokens, using `hmac.compare_digest` to prevent timing attacks.
@@ -220,18 +224,36 @@ All runtime state is currently stored in module-level Python data structures ins
 
 ---
 
-## 10. MCP Analytics Server (Standalone Module)
+## 10. MCP Analytics Server
 
-`services/gateway/app/mcp_server/` defines a `FastMCP("Tomato AI Platform")` server reading from `tracing.get_all_traces()` with six tools:
+The Tomato AI Platform integrates a FastMCP analytics server (`mcp==1.23.1`) into the FastAPI application using Streamable HTTP transport (`app.mount("/", protected_mcp_app)` in `main.py`).
 
-- `get_platform_summary`
-- `get_team_spending`
-- `get_top_spending_team`
-- `get_provider_stats`
-- `get_latency_metrics_tool`
-- `get_cache_metrics`
+**Endpoint:** `/mcp`
 
-It is currently **not mounted** inside `main.py`, and the `mcp` package is not yet listed in `requirements.txt`. Because `tracing.traces` is in-memory, mounting the MCP server inside the same FastAPI process (wrapped with `MCPBearerAuthMiddleware`) or backing traces with shared storage is required for it to read live gateway metrics.
+### Available Tools
+
+| Tool | Responsibility |
+| :--- | :--- |
+| `get_platform_summary` | Overall platform request, cost, token and performance metrics |
+| `get_team_spending` | Team-level spending and token usage |
+| `get_top_spending_team` | Identifies the highest-spending team |
+| `get_provider_stats` | Provider-level request and cost statistics |
+| `get_latency_metrics_tool` | Platform latency percentiles and error rate |
+| `get_cache_metrics` | Semantic cache hit and miss statistics |
+
+### Security
+
+- Bearer-token authentication through `MCPBearerAuthMiddleware`.
+- Constant-time token comparison using `hmac.compare_digest`.
+- DNS rebinding protection enabled through `TransportSecuritySettings`.
+- Local development hosts and the explicitly configured Cloud Run hostname (`MCP_ALLOWED_HOST`) are allowlisted.
+- `MCP_ACCESS_TOKEN` is supplied through environment configuration or Google Secret Manager.
+
+### Runtime Integration
+
+The MCP server runs in the same Python process as FastAPI. Its analytics tools read from the gateway's in-memory tracing module (`tracing.get_all_traces()`).
+
+Consequently, MCP analytics reflect the traces available to that application instance and are subject to the same persistence limitations as the gateway.
 
 ---
 
@@ -243,6 +265,7 @@ It is currently **not mounted** inside `main.py`, and the `mcp` package is not y
 | **Semantic cache embeds every non-tool request** | Adds a Gemini embedding round-trip and depends on `GEMINI_API_KEY` even on Groq-only paths | Make cache optional/configurable and reuse a singleton `genai.Client` in `semantic_cache.py` |
 | **Streaming path is Groq-only & unbilled** | Does not fall back to Gemini, does not record traces, and does not deduct tokens/cost | Add streaming usage capture, post-stream trace/billing hooks, and Gemini streaming fallback |
 | **`EVAL_MODE=true` in live deployment** | Exposes `/api/eval/*` and `X-Tomato-Chaos` for buildathon testing | Set `EVAL_MODE=false` after evaluation completes |
-| **Transient Gemini `503` responses** | Handled by automatic failover to Groq | Keep failover enabled; optionally add retry with short backoff before tripping circuit breaker |
+| **Prompt evaluation is keyword-based** | `evaluation.py` only performs case-insensitive keyword checks | Extend with LLM-as-judge or multi-model evaluation benchmarks if needed |
+| **Transient Gemini `503` responses** | Handled by automatic failover to Groq (no exponential backoff retries) | Keep failover enabled; optionally add retry with short backoff before tripping circuit breaker |
 | **`guardrails.py` assumes `str` content** | `redact_pii(message.content)` raises if `content` is `None` | Guard with `if message.content:` before calling `redact_pii` and `.lower()` |
-| **Prompt/refund routes lack team auth** | `/api/prompts/*` and `/api/refunds/check` are unauthenticated | Add `Depends(get_current_team)` and team-scoping if exposed beyond evaluation |
+| **Prompt/refund routes lack team auth** | `/api/prompts/*` and `/api/refunds/check` are unauthenticated — avoid exposing sensitive business operations through them in production | Add `Depends(get_current_team)` and team-scoping before production exposure |
